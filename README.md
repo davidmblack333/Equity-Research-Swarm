@@ -145,6 +145,26 @@ This is the part that matters with 16 concurrent Opus agents.
 
   `bench.py` measures both, per mode: worst-case overshoot, budget utilization,
   and refused-call count. See [Testing](#testing) for the current figures.
+
+  **What the benchmark shows** (mock mode, 20 trials per cell over a budget ×
+  concurrency grid). Strict never breaches, at any budget or concurrency. For
+  calibrated, worst-case overshoot is:
+
+  - **Invariant to `--concurrency`.** `try_reserve` runs *before* the concurrency
+    semaphore, so the reservations outstanding when the ceiling binds track how
+    many agents are concurrently *active*, not the concurrency cap. Measured
+    spread across concurrency at a fixed budget: **$0.000**.
+  - **A hump across budget, not a constant.** Overshoot only happens if the
+    ceiling binds *while under-reserved calls are in flight*. Below ~$0.5 the
+    ceiling binds (or the run stalls) before the team fans out, so little is in
+    flight; above ~$3 the run reaches its memo before the ceiling ever binds
+    (0 of 20 runs bind at $4); in between it binds mid-fan-out and catches first
+    calls, peaking at **~$0.09 near $1**.
+  - **Small in magnitude** because conservative estimates make per-call errors
+    predominantly negative (median −$0.02), so most cancel in aggregate and only
+    a few uncancelled first-call under-reservations remain. The peak (~$0.09)
+    stays under calibrated's tolerance (**$0.13** = 2 × the frozen p99 of
+    positive per-call error).
 - **Converge-early notice at 80%.** Agents are told to file what they have and
   stop opening new lines of investigation. Delivered as a mid-conversation
   `role: "system"` message so it does not invalidate the cached prompt prefix.
