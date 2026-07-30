@@ -70,6 +70,7 @@ class App:
                 # Real calls take seconds; give mock runs comparable pacing so
                 # the dashboard is actually watchable rather than over instantly.
                 mock_latency=max(0.0, float(params.get("mock_delay", 1.2))),
+                mock_seed=int(params.get("mock_seed", 0)),
             )
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"Bad settings: {e}"}

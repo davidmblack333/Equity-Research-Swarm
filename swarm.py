@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -82,6 +83,7 @@ class Config:
     idle_nudges: int = 3              # director wake-ups on quiescence before giving up
     mock: bool = False
     mock_latency: float = 0.05        # fake per-call latency, so runs are watchable
+    mock_seed: int = 0                # seed for mock token jitter; fixed (not None) so a run reproduces
     fallbacks: bool = True
     verbose: bool = False
 
@@ -1002,30 +1004,57 @@ class _MockBlock:
 
 
 class _MockUsage:
-    def __init__(self):
-        self.input_tokens = 1800
-        self.output_tokens = 420
-        self.cache_read_input_tokens = 3200
-        self.cache_creation_input_tokens = 0
+    def __init__(self, input_tokens: int, output_tokens: int,
+                 cache_read: int, cache_creation: int):
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cache_read_input_tokens = cache_read
+        self.cache_creation_input_tokens = cache_creation
 
 
 class _MockResponse:
-    def __init__(self, content, stop_reason="tool_use"):
+    def __init__(self, content, stop_reason="tool_use", usage: _MockUsage | None = None):
         self.content = content
         self.stop_reason = stop_reason
         self.stop_details = None
-        self.usage = _MockUsage()
+        self.usage = usage
         self.model = "mock"
 
 
 class _MockMessages:
-    """Scripted behaviour: file an artifact, hand off to a teammate, then stop."""
+    """Scripted behaviour: file an artifact, hand off to a teammate, then stop.
+
+    Token usage per call is drawn from a seeded RNG (see `_usage`) so mock runs
+    exercise the cost estimator against variable, realistic counts rather than a
+    constant -- which is the whole point of being able to prove the estimator.
+    """
 
     def __init__(self, swarm: "Swarm"):
         self.swarm = swarm
         self.step: dict[str, int] = {}
         self._n = 0
         self._memo_written = False
+        self.seed = swarm.cfg.mock_seed
+
+    def _usage(self, name: str, step: int) -> _MockUsage:
+        """Seeded synthetic token usage, keyed by (run seed, agent, step).
+
+        Seeding *per call* rather than drawing from one shared RNG makes a run
+        reproduce exactly regardless of the order concurrent calls interleave --
+        a given (agent, step) always yields the same counts. A string seed is
+        deliberate: random's str/bytes seeding is stable across processes,
+        whereas the builtin hash() is per-process randomised unless
+        PYTHONHASHSEED is pinned.
+        """
+        rng = random.Random(f"{self.seed}:{name}:{step}")
+        input_tokens = rng.randint(800, 6000)
+        output_tokens = rng.randint(200, 4000)
+        first_call = step == 0
+        # First call per agent writes the prompt-cache prefix; later calls read
+        # most of it back (60-90% of input), as prefix caching actually behaves.
+        cache_creation = input_tokens if first_call else 0
+        cache_read = 0 if first_call else int(input_tokens * rng.uniform(0.60, 0.90))
+        return _MockUsage(input_tokens, output_tokens, cache_read, cache_creation)
 
     async def create(self, **kw):
         await asyncio.sleep(self.swarm.cfg.mock_latency)
@@ -1035,45 +1064,50 @@ class _MockMessages:
         self._n += 1
         spec = next(a for a in ROSTER if a.name == name)
 
+        usage = self._usage(name, step)
+
+        def R(content, stop_reason="tool_use"):
+            return _MockResponse(content, stop_reason, usage)
+
         if spec.director:
             filed = len(self.swarm.ws.listing())
             if step == 0:
-                return _MockResponse([self._tool("write_artifact", {
+                return R([self._tool("write_artifact", {
                     "path": "00_mandate.md",
                     "content": "# Mandate (mock)\n\nCoverage assignments per agent.\n",
                 })])
             if step == 1:
-                return _MockResponse([self._tool("broadcast", {
+                return R([self._tool("broadcast", {
                     "subject": "Mandate filed - begin coverage",
                     "body": "00_mandate.md is on file. Start your section.",
                 })])
             if self._memo_written:
-                return _MockResponse([self._tool("finish_project", {
+                return R([self._tool("finish_project", {
                     "summary": "Mock run: 16 agents filed coverage, memo assembled.",
                 })])
             if filed >= 8:
                 self._memo_written = True
-                return _MockResponse([self._tool("write_artifact", {
+                return R([self._tool("write_artifact", {
                     "path": "99_RESEARCH_MEMO.md",
                     "content": "# Research memo (mock)\n\nAssembled from filed artifacts.\n",
                 })])
-            return _MockResponse([_MockBlock(type="text", text="Waiting on coverage.")],
-                                 "end_turn")
+            return R([_MockBlock(type="text", text="Waiting on coverage.")],
+                     "end_turn")
 
         if step == 0:
-            return _MockResponse([self._tool("list_artifacts", {})])
+            return R([self._tool("list_artifacts", {})])
         if step == 1:
-            return _MockResponse([self._tool("write_artifact", {
+            return R([self._tool("write_artifact", {
                 "path": f"mock_{spec.name}.md",
                 "content": f"# {spec.title} (mock)\n\nSection filed by {spec.name}.\n",
             })])
         if step == 2:
-            return _MockResponse([self._tool("send_message", {
+            return R([self._tool("send_message", {
                 "to": DIRECTOR_NAME,
                 "subject": f"{spec.title} section filed",
                 "body": f"mock_{spec.name}.md is on file.",
             })])
-        return _MockResponse([_MockBlock(type="text", text="Nothing further.")], "end_turn")
+        return R([_MockBlock(type="text", text="Nothing further.")], "end_turn")
 
     def _tool(self, name: str, args: dict) -> _MockBlock:
         return _MockBlock(type="tool_use", id=f"toolu_mock{self._n}", name=name, input=args)
@@ -1119,6 +1153,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mock", action="store_true", help="Run the machinery with no API calls")
     p.add_argument("--mock-delay", type=float, default=0.05,
                    help="Fake per-call latency in mock mode (default 0.05; try 1.0 to watch it)")
+    p.add_argument("--mock-seed", type=int, default=0,
+                   help="Seed for mock token jitter; same seed reproduces a run exactly (default 0)")
     p.add_argument("--no-fallbacks", action="store_true",
                    help="Disable server-side refusal fallbacks")
     p.add_argument("--verbose", action="store_true", help="Echo agent prose, not just actions")
@@ -1228,6 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
         max_turns_per_agent=a.max_turns,
         mock=a.mock,
         mock_latency=a.mock_delay,
+        mock_seed=a.mock_seed,
         fallbacks=not a.no_fallbacks,
         verbose=a.verbose,
     )
