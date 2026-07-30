@@ -75,6 +75,8 @@ class Config:
     model: str = "claude-opus-5"
     budget_usd: float = 5.0
     max_tokens: int = 16000
+    reservation_mode: str = "calibrated"  # "strict" = reserve max_tokens out (breach-proof) | "calibrated" = EWMA + margin
+    reservation_margin: float = 0.15      # calibrated-only safety margin added to each reservation
     api_concurrency: int = 6          # simultaneous in-flight API calls
     max_turns_per_agent: int = 12     # a turn = one inbound batch worked through
     max_tool_rounds: int = 14         # tool round-trips inside a single turn
@@ -140,13 +142,37 @@ class Ledger:
         self._avg_out = 1500.0         # rolling estimate of output tokens/call
         self._lock = asyncio.Lock()
 
-    def estimate(self, history: list[dict], max_tokens: int) -> float:
-        """Conservative pre-flight cost estimate for one call."""
+    def estimate(self, history: list[dict], max_tokens: int, *,
+                 system: str = "", mode: str = "calibrated",
+                 margin: float = 0.15) -> float:
+        """Pre-flight cost estimate for one call, used by admission control.
+
+        `est_in` counts the system prompt as well as the message history. The
+        system block is sent to the API separately (see `_call_model_inner`) and
+        is the single largest input -- billed at 1.25x as a cache write on the
+        first call per agent -- so omitting it, as this did originally,
+        systematically under-sizes every reservation. Counting it is a
+        correctness fix, independent of `mode`.
+
+        mode:
+          "strict"     -- reserve output at the full `max_tokens` ceiling. The API
+                          can never emit more than that, so the reservation is >=
+                          the call's actual cost and the ceiling cannot be
+                          breached by construction. The cost is lower budget
+                          utilization: it reserves headroom most calls will not use.
+          "calibrated" -- reserve the EWMA output estimate plus `margin`. Higher
+                          utilization, but a call can bill slightly above its
+                          reservation, so the ceiling is a tight statistical bound
+                          rather than a guarantee. bench.py measures the residual.
+        """
         pin, pout = PRICING.get(self.model, PRICING["claude-opus-5"])
-        chars = len(json.dumps(history, default=str))
+        chars = len(json.dumps(history, default=str)) + len(system)
         est_in = chars / 3.5                        # ~3.5 chars/token
+        if mode == "strict":
+            est_out = float(max_tokens)
+            return (est_in * pin + est_out * pout) / 1_000_000
         est_out = min(float(max_tokens), self._avg_out * 1.5 + 500)
-        return (est_in * pin + est_out * pout) / 1_000_000
+        return (est_in * pin + est_out * pout) / 1_000_000 * (1.0 + margin)
 
     async def try_reserve(self, est: float) -> bool:
         """Admission control: refuse a call that would breach the ceiling.
@@ -623,7 +649,12 @@ class Swarm:
         self.done.set()
 
     async def call_model(self, agent: Agent) -> Any | None:
-        est = self.ledger.estimate(agent.history, self.cfg.max_tokens)
+        est = self.ledger.estimate(
+            agent.history, self.cfg.max_tokens,
+            system=agent.system,
+            mode=self.cfg.reservation_mode,
+            margin=self.cfg.reservation_margin,
+        )
         if not await self.ledger.try_reserve(est):
             agent.set_status("blocked", f"budget ceiling; needed ${est:.3f}")
             self.log("budget", agent.name,
@@ -1145,7 +1176,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     p.add_argument("--question", default=None,
                    help="The research question. Defaults to something sensible for the mode.")
-    p.add_argument("--budget", type=float, default=5.0, help="Hard USD ceiling (default 5)")
+    p.add_argument("--budget", type=float, default=5.0, help="USD spending ceiling (default 5)")
+    p.add_argument("--reservation-mode", choices=["strict", "calibrated"], default="calibrated",
+                   help="strict = breach-proof (reserve max output); calibrated = higher utilization (default)")
+    p.add_argument("--reservation-margin", type=float, default=0.15,
+                   help="Calibrated-mode safety margin added to each reservation (default 0.15)")
     p.add_argument("--model", default="claude-opus-5")
     p.add_argument("--concurrency", type=int, default=6, help="Max in-flight API calls")
     p.add_argument("--max-minutes", type=float, default=45.0)
@@ -1259,6 +1294,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config(
         model=a.model,
         budget_usd=a.budget,
+        reservation_mode=a.reservation_mode,
+        reservation_margin=a.reservation_margin,
         api_concurrency=a.concurrency,
         max_minutes=a.max_minutes,
         max_turns_per_agent=a.max_turns,

@@ -1,8 +1,9 @@
 # Equity-research swarm
 
 16 specialist agents running concurrently, coordinating by message, producing a
-sourced research memo. Built on the Claude API (`claude-opus-5`) with a hard USD
-spending ceiling.
+sourced research memo. Built on the Claude API (`claude-opus-5`) with a
+reserve-then-commit USD spending ceiling — a breach-proof `strict` mode or a
+higher-utilization `calibrated` mode (see [Cost control](#cost-control)).
 
 **This produces research, not investment advice.** No agent will tell you what to
 buy, and a compliance-reviewer agent exists specifically to strike advice-like
@@ -129,10 +130,21 @@ to finish after three nudges from the supervisor.
 
 This is the part that matters with 16 concurrent Opus agents.
 
-- **Pre-flight admission control.** Every call is cost-estimated and reserved
-  against the ceiling *before* it is made; a call that would breach the cap is
-  refused. Checking spend afterwards does not work — 16 concurrent calls
-  overshoot together. Measured: a `--budget 0.40` run lands at $0.380.
+- **Pre-flight admission control.** Every call is cost-estimated and *reserved*
+  against the ceiling before it is made; a call whose reservation would breach
+  the cap is refused. Checking spend afterwards does not work — 16 concurrent
+  calls overshoot together. The estimate counts the system prompt (the largest
+  input), not just the message history.
+- **Two reservation modes** (`--reservation-mode`):
+  - `strict` reserves output at the full `max_tokens` cap, so a reservation is
+    always ≥ the call's actual cost and the ceiling **cannot** be breached — at
+    the price of lower budget utilization (it reserves headroom calls rarely use).
+  - `calibrated` (default) reserves an EWMA estimate plus a safety margin. It
+    uses far more of the budget, but a call can bill slightly above its
+    reservation, so the ceiling is a tight statistical bound, not a guarantee.
+
+  `bench.py` measures both, per mode: worst-case overshoot, budget utilization,
+  and refused-call count. See [Testing](#testing) for the current figures.
 - **Converge-early notice at 80%.** Agents are told to file what they have and
   stop opening new lines of investigation. Delivered as a mid-conversation
   `role: "system"` message so it does not invalidate the cached prompt prefix.
@@ -167,7 +179,9 @@ workspace/<timestamp>-<slug>/
 ```
 --tickers / --theme / --screen   universe mode (one required)
 --question TEXT                  override the research question
---budget FLOAT                   hard USD ceiling (default 5)
+--budget FLOAT                   USD spending ceiling (default 5)
+--reservation-mode MODE          strict (breach-proof) | calibrated (default)
+--reservation-margin FLOAT       calibrated safety margin (default 0.15)
 --model NAME                     default claude-opus-5
 --concurrency N                  max in-flight API calls (default 6)
 --max-turns N                    turn cap per agent (default 12)
