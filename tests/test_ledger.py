@@ -87,6 +87,23 @@ async def test_cost_arithmetic():
     assert led.cache_reads == 1000 and led.cache_writes == 1000
 
 
+# 5b -- cache savings counterfactual ----------------------------------------
+async def test_cache_savings_matches_record_counterfactual():
+    """cache_savings must equal (no-cache cost) - (actual cost), where the
+    no-cache counterfactual bills every cached token at the full input rate."""
+    led = Ledger(1e9, "claude-opus-5")
+    pin, pout = PRICING["claude-opus-5"]
+    u = Usage(i=1000, o=1000, cr=1000, cw=1000)
+    actual = await led.record("a", "claude-opus-5", u)
+    # counterfactual: reads + writes rebilled as ordinary full-rate input
+    no_cache = (1000 * pin + (1000 + 1000) * pin + 1000 * pout) / 1_000_000
+    gross, overhead, net = led.cache_savings
+    assert gross == pytest.approx(1000 * pin * 0.90 / 1_000_000)
+    assert overhead == pytest.approx(1000 * pin * 0.25 / 1_000_000)
+    assert net == pytest.approx(no_cache - actual)
+    assert net == pytest.approx(0.00325)
+
+
 # 6 -- EWMA convergence ------------------------------------------------------
 async def test_ewma_converges():
     led = Ledger(1e9, "claude-opus-5")

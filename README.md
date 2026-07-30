@@ -169,6 +169,11 @@ This is the part that matters with 16 concurrent Opus agents.
   stop opening new lines of investigation. Delivered as a mid-conversation
   `role: "system"` message so it does not invalidate the cached prompt prefix.
 - **Prompt caching** on each agent's system prompt (the largest stable block).
+  The run report and dashboard show the net USD saved — cache reads billed at
+  0.10× vs the full-rate counterfactual, minus the 0.25× write premium — and
+  what the run would otherwise have cost. **In mock mode this figure is
+  synthetic** (the mock invents the read/write split) and is labeled as such
+  everywhere it appears; a real dollar figure needs a live API run.
 - **Per-role effort levels** — `low` for the technical analyst, `high` for
   valuation, filings, bear-team, portfolio construction and the director.
 - **Caps**: turns per agent, tool rounds per turn, API concurrency, wall clock.

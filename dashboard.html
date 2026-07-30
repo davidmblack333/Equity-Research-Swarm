@@ -458,7 +458,7 @@ function renderRun(s) {
       <div>model <b class="mono">${esc(m.model || "")}</b>${m.mock ? ' <span class="tag hi">mock</span>' : ""}</div>
       <div>API calls <b>${l.calls}</b>${l.refused ? ` &middot; <span style="color:var(--stop)">${l.refused} refused by ceiling</span>` : ""}</div>
       <div>tokens <b>${l.tokens_in.toLocaleString()}</b> in / <b>${l.tokens_out.toLocaleString()}</b> out</div>
-      <div>cache reads <b>${l.cache_reads.toLocaleString()}</b></div>
+      <div>cache reads <b>${l.cache_reads.toLocaleString()}</b> &middot; saved <b>$${(l.cache_saved_net||0).toFixed(3)}</b> <span style="color:var(--dim)">(${(l.cache_saved_pct||0).toFixed(0)}% of pre-cache cost)</span>${l.cache_synthetic ? ' <span class="tag" title="Mock read/write split is invented by the jitter — not a measurement. Real figures need a live API run.">synthetic</span>' : ""}</div>
       <div>broadcasts <b>${s.bus.broadcasts}</b> &middot; queued <b>${s.bus.pending}</b></div>
       ${l.pressured ? '<div style="color:var(--tool)">80% of budget spent — agents told to converge</div>' : ""}
       ${s.stop_reason ? `<div style="color:var(--run);margin-top:4px"><b>Ended:</b> ${esc(s.stop_reason)}</div>` : ""}

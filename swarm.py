@@ -263,6 +263,23 @@ class Ledger:
         """80% burned -- time to tell agents to converge."""
         return self.spent >= self.budget * 0.8
 
+    @property
+    def cache_savings(self) -> tuple[float, float, float]:
+        """(gross, write_overhead, net) USD saved by prompt caching.
+
+        Counterfactual: every cached token billed at the full input rate. This
+        mirrors record() exactly -- a cache read costs 0.10x input, so vs full
+        rate it saves 0.90x; a cache write costs 1.25x, a 0.25x premium over
+        full input. So gross = reads x 0.90, overhead = writes x 0.25, both x
+        price_in; net = gross - overhead. (Verified: 1000 read + 1000 write +
+        1000 in + 1000 out on opus bills $0.03675 vs a $0.04000 no-cache
+        counterfactual -- a $0.00325 net saving the formula reproduces.)
+        """
+        pin, _ = PRICING.get(self.model, PRICING["claude-opus-5"])
+        gross = self.cache_reads * pin * 0.90 / 1_000_000
+        overhead = self.cache_writes * pin * 0.25 / 1_000_000
+        return gross, overhead, gross - overhead
+
 
 # --------------------------------------------------------------------------
 # Workspace
@@ -652,6 +669,12 @@ class Swarm:
                 "tokens_in": l.tokens_in,
                 "tokens_out": l.tokens_out,
                 "cache_reads": l.cache_reads,
+                "cache_writes": l.cache_writes,
+                "cache_saved_net": round(l.cache_savings[2], 4),
+                "cache_saved_pct": round(
+                    l.cache_savings[2] / (l.spent + l.cache_savings[2]) * 100
+                    if (l.spent + l.cache_savings[2]) > 0 else 0.0, 1),
+                "cache_synthetic": self.cfg.mock,
                 "pressured": l.pressured,
             },
             "bus": {"sent": self.bus.sent, "broadcasts": self.bus.broadcasts,
@@ -1041,6 +1064,13 @@ class Swarm:
         if l.refused:
             print(f"  refused      {l.refused} calls blocked by the ceiling")
         print(f"  cache        {l.cache_reads:,} read / {l.cache_writes:,} written")
+        _, _, net = l.cache_savings
+        would_have = l.spent + net
+        pct = net / would_have * 100 if would_have > 0 else 0.0
+        synth = (f" {C.YELLOW}[SYNTHETIC: mock read/write split, not a measurement]{C.RESET}"
+                 if self.cfg.mock else "")
+        print(f"  cache saved  ${net:.3f} net, {pct:.0f}% of the ${would_have:.2f} this run "
+              f"would otherwise have cost{synth}")
         print(f"  traffic      {self.bus.sent} messages, {self.bus.broadcasts} broadcasts")
         turns = sum(a.turns for a in self.agents.values())
         calls = sum(a.tool_calls for a in self.agents.values())
