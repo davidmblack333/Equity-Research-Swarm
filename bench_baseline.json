@@ -1,0 +1,18 @@
+{
+  "baseline_p99_positive_usd": 0.065791,
+  "measured_at_commit": "4562b80846ddc691031d6da926c84020cb589cff",
+  "measured_at_utc": "2026-07-30T17:10:17+00:00",
+  "trials": 10,
+  "budgets": [
+    0.5,
+    1.0,
+    2.0
+  ],
+  "concurrencies": [
+    1,
+    6,
+    16
+  ],
+  "n_positive_errors": 423,
+  "note": "Frozen tolerance input for bench.py's calibrated gate. Re-freeze ONLY as a deliberate, reviewed commit -- never automatically."
+}

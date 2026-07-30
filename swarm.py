@@ -680,6 +680,17 @@ class Swarm:
         self.done.set()
 
     async def call_model(self, agent: Agent) -> Any | None:
+        # Reserve BEFORE acquiring the api_concurrency semaphore, deliberately --
+        # do not "optimise" this by moving try_reserve past `async with self.sem`:
+        #   1. Tighter ceiling. Holding the reservation across the queue wait keeps
+        #      spent+reserved high while the call waits for a slot, so admission
+        #      refuses earlier. Reserving only after the semaphore would leave
+        #      fewer outstanding reservations, loosen admission, and widen the
+        #      overshoot tail.
+        #   2. Fail-fast. An unaffordable call is refused immediately instead of
+        #      waiting for a slot only to be turned away.
+        # (Measured: outstanding reservations, and thus worst-case overshoot, are
+        # governed by active-agent count, not api_concurrency -- see bench.py.)
         est = self.ledger.estimate(
             agent.history, self.cfg.max_tokens,
             system=agent.system,
