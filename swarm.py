@@ -127,9 +127,17 @@ def _enable_ansi() -> None:
 class Ledger:
     """Tracks spend against a hard ceiling."""
 
-    def __init__(self, budget_usd: float, model: str):
+    def __init__(self, budget_usd: float, model: str, *,
+                 reservation_mode: str = "calibrated",
+                 reservation_margin: float = 0.15,
+                 max_tokens: int = 16000):
         self.budget = budget_usd
         self.model = model
+        # Admission-control parameters, needed so `starved` knows the real
+        # per-call floor (strict reserves output at max_tokens, not the EWMA).
+        self.reservation_mode = reservation_mode
+        self.reservation_margin = reservation_margin
+        self.max_tokens = max_tokens
         self.spent = 0.0
         self.calls = 0
         self.tokens_in = 0
@@ -147,12 +155,20 @@ class Ledger:
                  margin: float = 0.15) -> float:
         """Pre-flight cost estimate for one call, used by admission control.
 
-        `est_in` counts the system prompt as well as the message history. The
-        system block is sent to the API separately (see `_call_model_inner`) and
-        is the single largest input -- billed at 1.25x as a cache write on the
-        first call per agent -- so omitting it, as this did originally,
-        systematically under-sizes every reservation. Counting it is a
-        correctness fix, independent of `mode`.
+        Two things this gets right that the original did not, both of which were
+        measured to under-size reservations:
+
+        1. It counts the system prompt, not just the message history. The system
+           block is sent to the API separately (see `_call_model_inner`) and is
+           the single largest input; omitting it under-reserved every call.
+        2. It bills that cacheable system block at the cache-WRITE rate (1.25x
+           pin, the multiplier record() uses for cache_creation), not a flat 1.0x.
+           A reservation must bound the worst case for those tokens: the first
+           call per agent -- and any call after the 5-min cache TTL lapses -- is a
+           write, billed at 1.25x. Billing flat left first calls (where
+           cache_creation is largest) under-reserved; that was measured to be 87%
+           of all calibrated-mode overshoot. The read rate (0.10x) is deliberately
+           NOT used -- reserving at it assumes a cache hit and under-reserves.
 
         mode:
           "strict"     -- reserve output at the full `max_tokens` ceiling. The API
@@ -166,13 +182,13 @@ class Ledger:
                           rather than a guarantee. bench.py measures the residual.
         """
         pin, pout = PRICING.get(self.model, PRICING["claude-opus-5"])
-        chars = len(json.dumps(history, default=str)) + len(system)
-        est_in = chars / 3.5                        # ~3.5 chars/token
+        sys_tok = len(system) / 3.5                 # ~3.5 chars/token
+        hist_tok = len(json.dumps(history, default=str)) / 3.5
+        in_cost = (sys_tok * 1.25 + hist_tok) * pin  # system billed at the cache-write rate
         if mode == "strict":
-            est_out = float(max_tokens)
-            return (est_in * pin + est_out * pout) / 1_000_000
+            return (in_cost + max_tokens * pout) / 1_000_000
         est_out = min(float(max_tokens), self._avg_out * 1.5 + 500)
-        return (est_in * pin + est_out * pout) / 1_000_000 * (1.0 + margin)
+        return (in_cost + est_out * pout) / 1_000_000 * (1.0 + margin)
 
     async def try_reserve(self, est: float) -> bool:
         """Admission control: refuse a call that would breach the ceiling.
@@ -227,9 +243,19 @@ class Ledger:
 
     @property
     def starved(self) -> bool:
-        """True when even a minimal call would breach the ceiling."""
+        """True when even a minimal affordable call would breach the ceiling.
+
+        Mode-aware: `strict` reserves output at `max_tokens`, so the real
+        admission floor in strict mode is a max_tokens-sized output reservation,
+        not an EWMA-sized one. A mode-blind floor reports False at a budget where
+        every strict call is in fact refused -- the run then idles through nudges
+        to the wall-clock limit instead of exiting cleanly on budget starvation.
+        """
         pin, pout = PRICING.get(self.model, PRICING["claude-opus-5"])
-        floor = (2000 * pin + self._avg_out * pout) / 1_000_000
+        if self.reservation_mode == "strict":
+            floor = (2000 * pin + self.max_tokens * pout) / 1_000_000
+        else:
+            floor = (2000 * pin + self._avg_out * pout) / 1_000_000 * (1.0 + self.reservation_margin)
         return self.spent + floor > self.budget
 
     @property
@@ -521,7 +547,12 @@ class Swarm:
         self.events: list[dict] = []
         self._event_id = 0
         self.ws = Workspace(run_dir)
-        self.ledger = Ledger(cfg.budget_usd, cfg.model)
+        self.ledger = Ledger(
+            cfg.budget_usd, cfg.model,
+            reservation_mode=cfg.reservation_mode,
+            reservation_margin=cfg.reservation_margin,
+            max_tokens=cfg.max_tokens,
+        )
         self.bus = Bus([a.name for a in ROSTER])
         self.sem = asyncio.Semaphore(cfg.api_concurrency)
         self.done = asyncio.Event()
