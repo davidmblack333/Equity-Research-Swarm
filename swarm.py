@@ -24,6 +24,7 @@ import random
 import re
 import sys
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -410,7 +411,9 @@ class Agent:
         self.history: list[dict] = []
         self.turns = 0
         self.tool_calls = 0
-        self.color = AGENT_COLORS[hash(spec.name) % len(AGENT_COLORS)]
+        # crc32, not hash(): builtin string hashing is randomised per process
+        # (PYTHONHASHSEED), so hash() gave each agent a different colour every run.
+        self.color = AGENT_COLORS[zlib.crc32(spec.name.encode()) % len(AGENT_COLORS)]
         # Live state, surfaced to the web dashboard.
         self.status = "waiting"      # waiting|thinking|tool|writing|capped|blocked|refused|error|done
         self.detail = ""
