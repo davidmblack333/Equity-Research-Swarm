@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+
+# Run + benchmark artifacts (regenerated; bench_baseline.json is committed on purpose)
+workspace/
+bench_results.json
+
+# Tooling
+.pytest_cache/
+.venv/
+venv/
+.env
+
+# OS cruft
+.DS_Store
+Thumbs.db

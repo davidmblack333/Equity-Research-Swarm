@@ -233,8 +233,36 @@ workspace/<timestamp>-<slug>/
 | `roster.py` | The 16 agents and their prompts — pure configuration, no API calls |
 | `web.py` | Local HTTP server: serves the dashboard, exposes run state as JSON |
 | `dashboard.html` | The dashboard. Self-contained, no CDN, light and dark themes |
+| `bench.py` | Ceiling benchmark across a budget × concurrency grid; writes `bench_results.json` |
+| `bench_baseline.json` | Frozen calibrated-tolerance input (committed; re-freeze only in a reviewed commit) |
+| `tests/` | pytest suite (`pytest` + `pytest-asyncio`, dev-only) |
 
-## Known limitations
+## Testing
+
+```bash
+pip install pytest pytest-asyncio      # dev-only; anthropic stays the only runtime dep
+python -m pytest -q                    # 146 tests, no network (an autouse fixture enforces it)
+```
+
+The benchmark doubles as a ceiling regression check — it exits non-zero if
+`strict` ever breaches or `calibrated` exceeds its frozen tolerance:
+
+```bash
+python bench.py --budgets 0.25,0.50,1.00,2.50 --trials 20
+python bench.py --baseline             # re-freeze the tolerance (reviewed commit only)
+python bench.py --real --trials 3      # calibrate against the live API (asks before spending)
+```
+
+**Measured** (mock mode, 20 trials per cell, budget × concurrency grid):
+
+- **`strict`: 0 ceiling breaches** at any budget or concurrency — breach is
+  impossible by construction (it reserves output at `max_tokens`).
+- **`calibrated`: worst-case overshoot +$0.087 (≈ +8.7%)**, at $1 — a hump that
+  is ~$0 at low and high budgets and invariant to concurrency (see
+  [Cost control](#cost-control)). Under the $0.13 frozen tolerance.
+- **Prompt-cache saving: ~$0.47 net (~10%) per run** — **synthetic** (mock mode
+  invents the read/write split; labeled as such in the report and dashboard). A
+  real figure needs a live API run, still blocked on Console credit.
 
 - **No market-data feed.** Agents get facts through web search, which is good
   for filings, news and reported financials but can return stale prices. Agents
