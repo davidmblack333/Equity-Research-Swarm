@@ -70,6 +70,20 @@ def _fallbacks_are_native() -> bool:
 FALLBACKS_NATIVE = _fallbacks_are_native()
 
 
+def _supports_mid_system(model: str) -> bool:
+    """Whether a model accepts a mid-conversation `role: "system"` message.
+
+    Current-generation models do; Claude 3.x / 2.x and the first 4-series 400 on
+    it. This is a best-effort guess from the name -- a 400 at call time is the
+    real backstop (see Swarm._call_model_inner), which flips the run to the
+    inline-prefix path and retries.
+    """
+    m = model.lower()
+    old_markers = ("claude-2", "claude-instant", "claude-3-", "claude-3.",
+                   "-opus-4-0", "-opus-4-1", "-sonnet-4-0", "-haiku-4-0")
+    return not any(k in m for k in old_markers)
+
+
 @dataclass
 class Config:
     model: str = "claude-opus-5"
@@ -87,6 +101,7 @@ class Config:
     mock_latency: float = 0.05        # fake per-call latency, so runs are watchable
     mock_seed: int = 0                # seed for mock token jitter; fixed (not None) so a run reproduces
     fallbacks: bool = True
+    system_messages: str = "auto"     # auto | on | off -- how to deliver the mid-run wrap-up notice
     verbose: bool = False
 
 
@@ -583,6 +598,9 @@ class Swarm:
         self.fatal = ""          # unrecoverable setup problem (billing/auth)
         self.transcript = run_dir / "_transcript.jsonl"
         self.fallbacks = cfg.fallbacks
+        # Flipped off if a call 400s on the mid-conversation system-role message;
+        # from then on the wrap-up notice is inlined into the user turn instead.
+        self.system_role_ok = True
 
         peer_names = [a.name for a in ROSTER]
         self.agents: dict[str, Agent] = {}
@@ -789,6 +807,20 @@ class Swarm:
                     kwargs.pop("extra_body", None)
                     kwargs.pop("fallbacks", None)
                     return await self.client.beta.messages.create(**kwargs)
+                has_sys = any(isinstance(m, dict) and m.get("role") == "system"
+                              for m in kwargs.get("messages", []))
+                if self.system_role_ok and has_sys and "system" in low:
+                    # This model rejects a mid-conversation system-role message.
+                    # Same degradation shape as the fallback case: drop the
+                    # feature for the rest of the run, inline the notice into the
+                    # user turn, and retry once rather than losing the turn.
+                    self.system_role_ok = False
+                    self._degrade_system_to_prefix(agent)
+                    kwargs["messages"] = agent.history
+                    self.log("warn", agent.name,
+                             f"{C.YELLOW}model rejects mid-conversation system messages; "
+                             f"inlining the wrap-up notice and retrying{C.RESET}")
+                    return await self.client.beta.messages.create(**kwargs)
                 self.log("error", agent.name, f"{C.RED}400 {msg[:200]}{C.RESET}")
             except anthropic.APIStatusError as e:
                 self.log("error", agent.name,
@@ -868,16 +900,52 @@ class Swarm:
 
     # ---------------- turn ----------------
 
+    def _system_msgs_enabled(self) -> bool:
+        """Whether to deliver the wrap-up notice as a mid-conversation
+        system-role message (vs inlining it into the user turn)."""
+        if not self.system_role_ok:      # a 400 already proved this model rejects it
+            return False
+        mode = self.cfg.system_messages
+        if mode == "on":
+            return True
+        if mode == "off":
+            return False
+        return _supports_mid_system(self.cfg.model)    # auto
+
+    def _degrade_system_to_prefix(self, agent: Agent) -> bool:
+        """Move a mid-conversation system-role notice into a user message as a
+        prefix, for models that reject the system role. This loses the
+        prefix-caching benefit (the notice now varies the user content), which
+        is the correct tradeoff over losing the turn to a 400."""
+        h = agent.history
+        for i in range(len(h) - 1, -1, -1):
+            if isinstance(h[i], dict) and h[i].get("role") == "system":
+                note = h[i]["content"]
+                del h[i]
+                order = list(range(i - 1, -1, -1)) + list(range(i, len(h)))
+                for j in order:
+                    if h[j].get("role") == "user" and isinstance(h[j].get("content"), str):
+                        h[j]["content"] = note + "\n\n---\n\n" + h[j]["content"]
+                        return True
+        return False
+
     async def take_turn(self, agent: Agent, batch: list[Envelope]) -> None:
         agent.turns += 1
         inbound = "\n\n---\n\n".join(e.render() for e in batch)
+        use_system = self.ledger.pressured and self._system_msgs_enabled()
+        if self.ledger.pressured and not use_system:
+            # This model won't take a mid-conversation system-role message, so
+            # inline the wrap-up notice into the user turn instead. Costs the
+            # prefix-caching benefit (variable user content), but delivers the
+            # notice rather than dropping it.
+            inbound = WRAP_UP_NOTICE + "\n\n---\n\n" + inbound
         agent.history.append({"role": "user", "content": inbound})
 
         if self.ledger.pressured and not self.warned:
             self.warned = True
             self.log("budget", "LEDGER",
                      f"{C.YELLOW}80% of ${self.ledger.budget:.2f} spent - telling agents to converge{C.RESET}")
-        if self.ledger.pressured:
+        if use_system:
             # Mid-conversation system message: adds the notice without
             # invalidating the cached system-prompt prefix.
             agent.history.append({"role": "system", "content": WRAP_UP_NOTICE})
@@ -1264,6 +1332,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Seed for mock token jitter; same seed reproduces a run exactly (default 0)")
     p.add_argument("--no-fallbacks", action="store_true",
                    help="Disable server-side refusal fallbacks")
+    p.add_argument("--system-messages", choices=["auto", "on", "off"], default="auto",
+                   help="Deliver the 80%% wrap-up notice as a mid-conversation system message: "
+                        "auto (detect from model), on, or off (always inline into the user turn)")
     p.add_argument("--verbose", action="store_true", help="Echo agent prose, not just actions")
     p.add_argument("--out", default="workspace", help="Output root (default ./workspace)")
     return p.parse_args(argv)
@@ -1375,6 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
         mock_latency=a.mock_delay,
         mock_seed=a.mock_seed,
         fallbacks=not a.no_fallbacks,
+        system_messages=a.system_messages,
         verbose=a.verbose,
     )
 
