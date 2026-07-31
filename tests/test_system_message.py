@@ -47,6 +47,47 @@ class _RejectOnceClient:
         self.beta = type("B", (), {"messages": self.messages})()
 
 
+class _RejectThinkingMessages:
+    """400s the first time it sees an adaptive-thinking request, then succeeds."""
+
+    def __init__(self):
+        self.calls = 0
+        self.saw_thinking_after_reject = None
+
+    async def create(self, **kw):
+        self.calls += 1
+        has_thinking = "thinking" in kw
+        if has_thinking and self.calls == 1:
+            req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+            raise anthropic.BadRequestError(
+                "adaptive thinking is not supported on this model",
+                response=httpx.Response(400, request=req), body=None)
+        self.saw_thinking_after_reject = has_thinking
+        return S._MockResponse([S._MockBlock(type="text", text="ok")], "end_turn",
+                               usage=S._MockUsage(500, 100, 0, 500))
+
+
+class _RejectThinkingClient:
+    def __init__(self):
+        self.messages = _RejectThinkingMessages()
+        self.beta = type("B", (), {"messages": self.messages})()
+
+
+async def test_400_on_thinking_degrades_and_retries(tmp_path):
+    """A model that rejects adaptive thinking (e.g. Haiku 4.5) must not lose
+    every turn: drop thinking, retry once, and stay dropped for the run."""
+    cfg = Config(mock=True, mock_latency=0.0, budget_usd=5.0, model="claude-haiku-4-5")
+    sw = build_swarm("tickers", "NVDA,COST", None, cfg, str(tmp_path))
+    client = _RejectThinkingClient()
+    sw.client = client
+    agent = sw.agents[DIRECTOR_NAME]
+    await sw.take_turn(agent, [Envelope("OPERATOR", agent.name, "s", "b", "system")])
+    assert sw.thinking_ok is False                       # flipped by the 400
+    assert client.messages.calls == 2                    # rejected once, retried once
+    assert client.messages.saw_thinking_after_reject is False  # retry carried no thinking
+    assert any(m.get("role") == "assistant" for m in agent.history)  # turn completed
+
+
 def _has_system_msg(h):
     return any(isinstance(m, dict) and m.get("role") == "system" for m in h)
 

@@ -621,6 +621,9 @@ class Swarm:
         # Flipped off if a call 400s on the mid-conversation system-role message;
         # from then on the wrap-up notice is inlined into the user turn instead.
         self.system_role_ok = True
+        # Flipped off if a call 400s on adaptive thinking (unsupported on some
+        # models, e.g. Haiku 4.5); the run then continues without it.
+        self.thinking_ok = True
 
         peer_names = [a.name for a in ROSTER]
         self.agents: dict[str, Agent] = {}
@@ -786,8 +789,11 @@ class Swarm:
             "messages": agent.history,
             "tools": agent.tools,
             "output_config": {"effort": agent.spec.effort},
-            "thinking": {"type": "adaptive"},
         }
+        if self.thinking_ok:
+            # Adaptive thinking. Not supported on every model (e.g. Haiku 4.5
+            # 400s on it); dropped for the rest of the run on the first such 400.
+            kwargs["thinking"] = {"type": "adaptive"}
         if self.fallbacks and not self.cfg.mock:
             # Claude Opus 5's safety classifiers can decline a request; this
             # re-runs it server-side on Anthropic's recommended fallback model
@@ -828,6 +834,15 @@ class Swarm:
                     kwargs.pop("betas", None)
                     kwargs.pop("extra_body", None)
                     kwargs.pop("fallbacks", None)
+                    return await self.client.beta.messages.create(**kwargs)
+                if self.thinking_ok and "thinking" in low and "thinking" in kwargs:
+                    # This model rejects adaptive thinking (e.g. Haiku 4.5). Same
+                    # degradation shape as above: drop it for the rest of the run
+                    # and retry once, rather than losing every turn to a 400.
+                    self.thinking_ok = False
+                    kwargs.pop("thinking", None)
+                    self.log("warn", agent.name,
+                             f"{C.YELLOW}model rejects adaptive thinking; continuing without{C.RESET}")
                     return await self.client.beta.messages.create(**kwargs)
                 has_sys = any(isinstance(m, dict) and m.get("role") == "system"
                               for m in kwargs.get("messages", []))
