@@ -104,6 +104,37 @@ async def test_cache_savings_matches_record_counterfactual():
     assert net == pytest.approx(0.00325)
 
 
+# 5c -- web_search cost folded into spend -----------------------------------
+async def test_web_search_cost_folded_into_spend():
+    """Server-side web_search is billed per request outside the token counts;
+    it must be folded into spent so admission control sees it."""
+    led = Ledger(1e9, "claude-opus-5", search_price_usd=0.01)
+    pin, pout = PRICING["claude-opus-5"]
+
+    class _STU:
+        web_search_requests = 3
+
+    class _U:
+        input_tokens = 1000
+        output_tokens = 1000
+        cache_read_input_tokens = 0
+        cache_creation_input_tokens = 0
+        server_tool_use = _STU()
+
+    token_cost = (1000 * pin + 1000 * pout) / 1_000_000
+    cost = await led.record("a", "claude-opus-5", _U())
+    assert led.searches == 3
+    assert led.search_spend == pytest.approx(0.03)
+    assert cost == pytest.approx(token_cost + 0.03)
+    assert led.spent == pytest.approx(token_cost + 0.03)   # admission will now see it
+
+
+async def test_no_search_usage_bills_zero():
+    led = Ledger(1e9, "claude-opus-5")
+    await led.record("a", "claude-opus-5", Usage(i=100, o=100))  # no server_tool_use attr
+    assert led.searches == 0 and led.search_spend == 0.0
+
+
 # 6 -- EWMA convergence ------------------------------------------------------
 async def test_ewma_converges():
     led = Ledger(1e9, "claude-opus-5")

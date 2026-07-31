@@ -180,6 +180,11 @@ This is the part that matters with 16 concurrent Opus agents.
 - **Context trimming** drops whole oldest rounds, never splitting a
   `tool_use`/`tool_result` pair.
 - **Loop guard**: an identical tool call is refused after two repeats.
+- **Server-side `web_search` is metered too.** Anthropic bills web search per
+  request ($10 per 1,000 = $0.01, `--search-price`), outside the token counts.
+  Each search is folded into `spent`, so admission control accounts for it and
+  the ceiling holds on search-heavy runs — not only token spend. Reported as its
+  own line in the final breakdown.
 - **`--mock`** runs the entire machine with a scripted responder for $0.
 
 Spend is reported per agent at the end, and every event is logged to
@@ -235,9 +240,6 @@ workspace/<timestamp>-<slug>/
   for filings, news and reported financials but can return stale prices. Agents
   are instructed to date every price. For live quotes or clean fundamentals,
   add a data source or drop a CSV into the workspace and tell the agents about it.
-- **`web_search` costs are Anthropic's server-side tool charges** and are not
-  captured by the token ledger, so real spend runs slightly above the reported
-  figure on search-heavy runs.
 - **Agents can still be wrong together.** The bear-team and fact-checker exist to
   reduce correlated error, not eliminate it. Treat the memo as a starting point
   for your own work.

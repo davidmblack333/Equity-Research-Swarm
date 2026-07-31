@@ -92,6 +92,7 @@ class Config:
     max_tokens: int = 16000
     reservation_mode: str = "calibrated"  # "strict" = reserve max_tokens out (breach-proof) | "calibrated" = EWMA + margin
     reservation_margin: float = 0.15      # calibrated-only safety margin added to each reservation
+    search_price_usd: float = 0.01        # $/web_search: Anthropic bills $10 per 1,000 searches
     api_concurrency: int = 6          # simultaneous in-flight API calls
     max_turns_per_agent: int = 12     # a turn = one inbound batch worked through
     max_tool_rounds: int = 14         # tool round-trips inside a single turn
@@ -146,7 +147,8 @@ class Ledger:
     def __init__(self, budget_usd: float, model: str, *,
                  reservation_mode: str = "calibrated",
                  reservation_margin: float = 0.15,
-                 max_tokens: int = 16000):
+                 max_tokens: int = 16000,
+                 search_price_usd: float = 0.01):
         self.budget = budget_usd
         self.model = model
         # Admission-control parameters, needed so `starved` knows the real
@@ -154,12 +156,15 @@ class Ledger:
         self.reservation_mode = reservation_mode
         self.reservation_margin = reservation_margin
         self.max_tokens = max_tokens
+        self.search_price_usd = search_price_usd
         self.spent = 0.0
         self.calls = 0
         self.tokens_in = 0
         self.tokens_out = 0
         self.cache_reads = 0
         self.cache_writes = 0
+        self.searches = 0
+        self.search_spend = 0.0
         self.by_agent: dict[str, float] = {}
         self.reserved = 0.0            # cost of calls currently in flight
         self.refused = 0               # calls blocked by admission control
@@ -229,13 +234,22 @@ class Ledger:
         raw_out = getattr(usage, "output_tokens", 0) or 0
         c_read = getattr(usage, "cache_read_input_tokens", 0) or 0
         c_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        # Server-side web_search is billed by Anthropic per request, OUTSIDE the
+        # token counts, at $10 per 1,000 searches = $0.01/search (Anthropic web
+        # search tool pricing). Folding it into spent is what makes the ceiling
+        # hold on search-heavy runs: admission control sees the accumulated
+        # search spend on the next call. (Billed post-hoc from the reported
+        # count -- the pre-flight estimate does not know a call will search.)
+        searches = getattr(getattr(usage, "server_tool_use", None),
+                           "web_search_requests", 0) or 0
+        search_cost = searches * self.search_price_usd
 
         cost = (
             raw_in * pin
             + c_write * pin * 1.25
             + c_read * pin * 0.10
             + raw_out * pout
-        ) / 1_000_000
+        ) / 1_000_000 + search_cost
 
         async with self._lock:
             self.spent += cost
@@ -244,6 +258,8 @@ class Ledger:
             self.tokens_out += raw_out
             self.cache_reads += c_read
             self.cache_writes += c_write
+            self.searches += searches
+            self.search_spend += search_cost
             self.by_agent[agent] = self.by_agent.get(agent, 0.0) + cost
             if raw_out:
                 self._avg_out = self._avg_out * 0.8 + raw_out * 0.2
@@ -587,6 +603,7 @@ class Swarm:
             reservation_mode=cfg.reservation_mode,
             reservation_margin=cfg.reservation_margin,
             max_tokens=cfg.max_tokens,
+            search_price_usd=cfg.search_price_usd,
         )
         self.bus = Bus([a.name for a in ROSTER])
         self.sem = asyncio.Semaphore(cfg.api_concurrency)
@@ -696,6 +713,8 @@ class Swarm:
                     l.cache_savings[2] / (l.spent + l.cache_savings[2]) * 100
                     if (l.spent + l.cache_savings[2]) > 0 else 0.0, 1),
                 "cache_synthetic": self.cfg.mock,
+                "searches": l.searches,
+                "search_spend": round(l.search_spend, 4),
                 "pressured": l.pressured,
             },
             "bus": {"sent": self.bus.sent, "broadcasts": self.bus.broadcasts,
@@ -1134,6 +1153,9 @@ class Swarm:
               f"({l.calls} API calls, {l.tokens_in:,} in / {l.tokens_out:,} out)")
         if l.refused:
             print(f"  refused      {l.refused} calls blocked by the ceiling")
+        if l.searches:
+            print(f"  web search   {l.searches} searches, ${l.search_spend:.3f} "
+                  f"(server-side tool, folded into spend above)")
         print(f"  cache        {l.cache_reads:,} read / {l.cache_writes:,} written")
         _, _, net = l.cache_savings
         would_have = l.spent + net
@@ -1324,6 +1346,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="strict = breach-proof (reserve max output); calibrated = higher utilization (default)")
     p.add_argument("--reservation-margin", type=float, default=0.15,
                    help="Calibrated-mode safety margin added to each reservation (default 0.15)")
+    p.add_argument("--search-price", type=float, default=0.01,
+                   help="USD per web_search request, folded into spend (default 0.01 = $10/1k)")
     p.add_argument("--model", default="claude-opus-5")
     p.add_argument("--concurrency", type=int, default=6, help="Max in-flight API calls")
     p.add_argument("--max-minutes", type=float, default=45.0)
@@ -1442,6 +1466,7 @@ def main(argv: list[str] | None = None) -> int:
         budget_usd=a.budget,
         reservation_mode=a.reservation_mode,
         reservation_margin=a.reservation_margin,
+        search_price_usd=a.search_price,
         api_concurrency=a.concurrency,
         max_minutes=a.max_minutes,
         max_turns_per_agent=a.max_turns,
