@@ -624,6 +624,8 @@ class Swarm:
         # Flipped off if a call 400s on adaptive thinking (unsupported on some
         # models, e.g. Haiku 4.5); the run then continues without it.
         self.thinking_ok = True
+        # Same, for the output_config effort control (also Opus/Sonnet-5 only).
+        self.effort_ok = True
 
         peer_names = [a.name for a in ROSTER]
         self.agents: dict[str, Agent] = {}
@@ -788,11 +790,13 @@ class Swarm:
             ],
             "messages": agent.history,
             "tools": agent.tools,
-            "output_config": {"effort": agent.spec.effort},
         }
+        # Optional Opus/Sonnet-5 features. Smaller models (e.g. Haiku 4.5) 400 on
+        # these; each is dropped for the rest of the run the first time the API
+        # rejects it (see the degrade loop below).
+        if self.effort_ok:
+            kwargs["output_config"] = {"effort": agent.spec.effort}
         if self.thinking_ok:
-            # Adaptive thinking. Not supported on every model (e.g. Haiku 4.5
-            # 400s on it); dropped for the rest of the run on the first such 400.
             kwargs["thinking"] = {"type": "adaptive"}
         if self.fallbacks and not self.cfg.mock:
             # Claude Opus 5's safety classifiers can decline a request; this
@@ -806,64 +810,74 @@ class Swarm:
 
         async with self.sem:
             agent.set_status("thinking", f"model call, effort={agent.spec.effort}")
-            try:
-                return await self.client.beta.messages.create(**kwargs)
-            except anthropic.AuthenticationError as e:
-                self.fail_fast(
-                    "Authentication failed. Run `ant auth login` again, or set a "
-                    "valid ANTHROPIC_API_KEY, then restart the launcher.", str(e))
-            except anthropic.PermissionDeniedError as e:
-                self.fail_fast(
-                    "Your credentials are not permitted to call this model. Check "
-                    "the workspace and model access on your Anthropic account.", str(e))
-            except anthropic.BadRequestError as e:
-                msg = str(e)
-                low = msg.lower()
-                if "credit balance" in low or "plans & billing" in low or "billing" in low:
+            # A model may reject several optional Opus-5 features (adaptive
+            # thinking, the effort control, server-side fallbacks, a
+            # mid-conversation system message). Strip whichever the API names in
+            # a 400 and retry, so a run on a smaller model (e.g. Haiku 4.5)
+            # degrades feature-by-feature instead of losing every turn. Bounded
+            # so a genuine, non-degradable 400 can't spin.
+            for _ in range(6):
+                try:
+                    return await self.client.beta.messages.create(**kwargs)
+                except anthropic.AuthenticationError as e:
                     self.fail_fast(
-                        "No Anthropic API credit. Your login is valid, but API usage "
-                        "is billed separately from a Claude subscription -- add credit "
-                        "at console.anthropic.com under Plans & Billing, or run in "
-                        "Mock mode.", msg)
+                        "Authentication failed. Run `ant auth login` again, or set a "
+                        "valid ANTHROPIC_API_KEY, then restart the launcher.", str(e))
                     return None
-                if "fallback" in msg.lower() and self.fallbacks:
-                    # Older API surface: drop the feature for the rest of the run.
-                    self.fallbacks = False
-                    self.log("warn", agent.name,
-                             f"{C.YELLOW}server-side fallbacks unavailable; continuing without{C.RESET}")
-                    kwargs.pop("betas", None)
-                    kwargs.pop("extra_body", None)
-                    kwargs.pop("fallbacks", None)
-                    return await self.client.beta.messages.create(**kwargs)
-                if self.thinking_ok and "thinking" in low and "thinking" in kwargs:
-                    # This model rejects adaptive thinking (e.g. Haiku 4.5). Same
-                    # degradation shape as above: drop it for the rest of the run
-                    # and retry once, rather than losing every turn to a 400.
-                    self.thinking_ok = False
-                    kwargs.pop("thinking", None)
-                    self.log("warn", agent.name,
-                             f"{C.YELLOW}model rejects adaptive thinking; continuing without{C.RESET}")
-                    return await self.client.beta.messages.create(**kwargs)
-                has_sys = any(isinstance(m, dict) and m.get("role") == "system"
-                              for m in kwargs.get("messages", []))
-                if self.system_role_ok and has_sys and "system" in low:
-                    # This model rejects a mid-conversation system-role message.
-                    # Same degradation shape as the fallback case: drop the
-                    # feature for the rest of the run, inline the notice into the
-                    # user turn, and retry once rather than losing the turn.
-                    self.system_role_ok = False
-                    self._degrade_system_to_prefix(agent)
-                    kwargs["messages"] = agent.history
-                    self.log("warn", agent.name,
-                             f"{C.YELLOW}model rejects mid-conversation system messages; "
-                             f"inlining the wrap-up notice and retrying{C.RESET}")
-                    return await self.client.beta.messages.create(**kwargs)
-                self.log("error", agent.name, f"{C.RED}400 {msg[:200]}{C.RESET}")
-            except anthropic.APIStatusError as e:
-                self.log("error", agent.name,
-                         f"{C.RED}API {e.status_code}: {str(e)[:160]}{C.RESET}")
-            except anthropic.APIConnectionError as e:
-                self.log("error", agent.name, f"{C.RED}connection: {str(e)[:160]}{C.RESET}")
+                except anthropic.PermissionDeniedError as e:
+                    self.fail_fast(
+                        "Your credentials are not permitted to call this model. Check "
+                        "the workspace and model access on your Anthropic account.", str(e))
+                    return None
+                except anthropic.BadRequestError as e:
+                    msg = str(e)
+                    low = msg.lower()
+                    if "credit balance" in low or "plans & billing" in low or "billing" in low:
+                        self.fail_fast(
+                            "No Anthropic API credit. Your login is valid, but API usage "
+                            "is billed separately from a Claude subscription -- add credit "
+                            "at console.anthropic.com under Plans & Billing, or run in "
+                            "Mock mode.", msg)
+                        return None
+                    if "fallback" in low and self.fallbacks:
+                        self.fallbacks = False
+                        kwargs.pop("betas", None)
+                        kwargs.pop("extra_body", None)
+                        kwargs.pop("fallbacks", None)
+                        self.log("warn", agent.name,
+                                 f"{C.YELLOW}server-side fallbacks unavailable; continuing without{C.RESET}")
+                        continue
+                    if self.thinking_ok and "thinking" in low and "thinking" in kwargs:
+                        self.thinking_ok = False
+                        kwargs.pop("thinking", None)
+                        self.log("warn", agent.name,
+                                 f"{C.YELLOW}model rejects adaptive thinking; continuing without{C.RESET}")
+                        continue
+                    if self.effort_ok and "effort" in low and "output_config" in kwargs:
+                        self.effort_ok = False
+                        kwargs.pop("output_config", None)
+                        self.log("warn", agent.name,
+                                 f"{C.YELLOW}model rejects the effort parameter; continuing without{C.RESET}")
+                        continue
+                    has_sys = any(isinstance(m, dict) and m.get("role") == "system"
+                                  for m in kwargs.get("messages", []))
+                    if self.system_role_ok and has_sys and "system" in low:
+                        self.system_role_ok = False
+                        self._degrade_system_to_prefix(agent)
+                        kwargs["messages"] = agent.history
+                        self.log("warn", agent.name,
+                                 f"{C.YELLOW}model rejects mid-conversation system messages; "
+                                 f"inlining the wrap-up notice and retrying{C.RESET}")
+                        continue
+                    self.log("error", agent.name, f"{C.RED}400 {msg[:200]}{C.RESET}")
+                    return None
+                except anthropic.APIStatusError as e:
+                    self.log("error", agent.name,
+                             f"{C.RED}API {e.status_code}: {str(e)[:160]}{C.RESET}")
+                    return None
+                except anthropic.APIConnectionError as e:
+                    self.log("error", agent.name, f"{C.RED}connection: {str(e)[:160]}{C.RESET}")
+                    return None
         return None
 
     # ---------------- tools ----------------
@@ -1367,6 +1381,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--concurrency", type=int, default=6, help="Max in-flight API calls")
     p.add_argument("--max-minutes", type=float, default=45.0)
     p.add_argument("--max-turns", type=int, default=12, help="Turn cap per agent")
+    p.add_argument("--max-tokens", type=int, default=16000,
+                   help="Max output tokens per call (lower for smaller models, e.g. 8000 for Haiku)")
     p.add_argument("--mock", action="store_true", help="Run the machinery with no API calls")
     p.add_argument("--mock-delay", type=float, default=0.05,
                    help="Fake per-call latency in mock mode (default 0.05; try 1.0 to watch it)")
@@ -1485,6 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
         api_concurrency=a.concurrency,
         max_minutes=a.max_minutes,
         max_turns_per_agent=a.max_turns,
+        max_tokens=a.max_tokens,
         mock=a.mock,
         mock_latency=a.mock_delay,
         mock_seed=a.mock_seed,

@@ -88,6 +88,46 @@ async def test_400_on_thinking_degrades_and_retries(tmp_path):
     assert any(m.get("role") == "assistant" for m in agent.history)  # turn completed
 
 
+class _RejectThinkingThenEffortMessages:
+    """400s on adaptive thinking, then on the effort param, then succeeds --
+    the real Haiku sequence. The degrade loop must strip both and complete."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def create(self, **kw):
+        self.calls += 1
+        req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        if "thinking" in kw:
+            raise anthropic.BadRequestError(
+                "adaptive thinking is not supported on this model",
+                response=httpx.Response(400, request=req), body=None)
+        if "output_config" in kw:
+            raise anthropic.BadRequestError(
+                "This model does not support the effort parameter.",
+                response=httpx.Response(400, request=req), body=None)
+        return S._MockResponse([S._MockBlock(type="text", text="ok")], "end_turn",
+                               usage=S._MockUsage(500, 100, 0, 500))
+
+
+class _RejectThinkingThenEffortClient:
+    def __init__(self):
+        self.messages = _RejectThinkingThenEffortMessages()
+        self.beta = type("B", (), {"messages": self.messages})()
+
+
+async def test_two_unsupported_features_strip_in_one_loop(tmp_path):
+    cfg = Config(mock=True, mock_latency=0.0, budget_usd=5.0, model="claude-haiku-4-5")
+    sw = build_swarm("tickers", "NVDA,COST", None, cfg, str(tmp_path))
+    client = _RejectThinkingThenEffortClient()
+    sw.client = client
+    agent = sw.agents[DIRECTOR_NAME]
+    await sw.take_turn(agent, [Envelope("OPERATOR", agent.name, "s", "b", "system")])
+    assert sw.thinking_ok is False and sw.effort_ok is False   # both stripped
+    assert client.messages.calls == 3                          # thinking 400, effort 400, success
+    assert any(m.get("role") == "assistant" for m in agent.history)  # turn completed
+
+
 def _has_system_msg(h):
     return any(isinstance(m, dict) and m.get("role") == "system" for m in h)
 
