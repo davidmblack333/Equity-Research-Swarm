@@ -1,8 +1,8 @@
-# stock_swarm — notes for a fresh session
+# stock_swarm — maintainer notes
 
-Location: `C:\Users\dmblack\Desktop\files\stock_swarm`. A 16-agent concurrent
-equity-research swarm on the Anthropic API. See `README.md` and the git history
-for how it works; this file records only what the code cannot tell you.
+A 16-agent concurrent equity-research swarm on the Anthropic API. See
+`README.md` and the git history for how it works; this file records only what
+the code cannot tell you.
 
 ## Load-bearing invariants — do NOT "optimize" these away
 
